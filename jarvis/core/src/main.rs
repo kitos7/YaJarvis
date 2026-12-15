@@ -450,6 +450,7 @@ async fn run(f: Flags, store: settings::Store) {
     }
     #[cfg(unix)]
     alice::watch_mic(mic.clone());
+    alice::watch_voice_activity();
     let (listener, det) = wake::Listener::new(&f.data, &store, host.wake_training());
     let player = {
         let st = store.clone();
@@ -661,7 +662,7 @@ async fn run(f: Flags, store: settings::Store) {
         music::volume_loop(
             music.clone(),
             host.clone(),
-            move || e.upgrade().is_some_and(|e| e.ducks_music()),
+            move || alice::native_voice_active() || e.upgrade().is_some_and(|e| e.ducks_music()),
             move || {
                 let base = vol_store.with(|s| s.music_volume);
                 e_mvol.upgrade().map_or(base, |e| e.alarm_music_volume(base))

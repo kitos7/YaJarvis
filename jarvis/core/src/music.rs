@@ -2202,6 +2202,32 @@ pub async fn set_current_track_as_default_alarm(
     format!("Поставил «{display_name}» на будильник по умолчанию.")
 }
 
+fn watch_spotify_connect(music: Arc<Music>, host: Arc<Host>) {
+    tokio::spawn(async move {
+        let marker = std::path::Path::new("/data/opt/soloist/remote-ctl.json");
+        let mut was_playing = false;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if !marker.is_file() {
+                was_playing = false;
+                continue;
+            }
+            if music.active_provider_id().as_deref() == Some("spotify") {
+                was_playing = music.state().playing;
+                continue;
+            }
+            let Some(provider) = host.music_provider("spotify") else { continue };
+            let Ok(out) = provider.runtime.request("music", json!({"op":"state"}), Duration::from_secs(2)).await else { continue };
+            let state = out.get("state").unwrap_or(&out);
+            let playing = state["playing"] == true;
+            if playing && !was_playing {
+                music.adopt_from_command(&host, "spotify", Some(state.clone())).await;
+            }
+            was_playing = playing;
+        }
+    });
+}
+
 pub fn volume_loop(
     music: Arc<Music>,
     host: Arc<Host>,
@@ -2209,10 +2235,12 @@ pub fn volume_loop(
     music_volume: impl Fn() -> i64 + Send + 'static,
     gain_scale: impl Fn() -> f64 + Send + 'static,
 ) {
+    watch_spotify_connect(music.clone(), host.clone());
     tokio::spawn(async move {
         let mut playing_rx = music.playing_tx.subscribe();
         let mut active_rx = music.active_tx.subscribe();
         let mut last_vol: Option<(String, f64)> = None;
+        let mut spotify_ducked = false;
         let mut duck_unsupported: HashSet<String> = HashSet::new();
         let mut state_unsupported: HashSet<String> = HashSet::new();
         let mut last_state_poll = Instant::now() - Duration::from_secs(10);
@@ -2230,7 +2258,8 @@ pub fn volume_loop(
                 .and_then(|id| host.music_provider(id))
                 .or_else(|| host.music_providers().into_iter().next());
             if *playing_rx.borrow() {
-                let v = music_gain(music_volume(), duck()) * gain_scale().clamp(0.0, 1.0);
+                let ducked = duck();
+                let v = music_gain(music_volume(), ducked) * gain_scale().clamp(0.0, 1.0);
                 if let Some(ref p) = provider
                     && !duck_unsupported.contains(&p.id)
                     && last_vol
@@ -2238,7 +2267,13 @@ pub fn volume_loop(
                         .is_none_or(|(id, prev)| id != &p.id || (*prev - v).abs() > 1e-4)
                 {
                     match p.runtime.notify("volume", json!({"v": v})).await {
-                        Ok(()) => last_vol = Some((p.id.clone(), v)),
+                        Ok(()) => {
+                            last_vol = Some((p.id.clone(), v));
+                            if p.id == "spotify" && spotify_ducked != ducked {
+                                spotify_ducked = ducked;
+                                log::info!("Spotify: приглушение {}, коэффициент {:.3}", if ducked { "включено" } else { "выключено" }, v);
+                            }
+                        }
                         Err(err) if is_unsupported_op(&err) => {
                             duck_unsupported.insert(p.id.clone());
                         }
