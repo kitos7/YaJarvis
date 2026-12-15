@@ -91,6 +91,7 @@ impl Classic {
     }
     async fn turn(&self,context:&Context,pcm:Vec<i16>,generation:u64)->Result<(),String>{
         let stt=context.profile.effective_stt_engine();
+        let started = std::time::Instant::now();
         let wav_b64=B64.encode(wav(&pcm));
         let response=match stt {
             "openai"|"elevenlabs"=>{
@@ -106,6 +107,8 @@ impl Classic {
                 Err(e) => { log::warn!("классический STT ({id}): {e}"); self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); return Err(e); }
             },
         };
+        let peak = pcm.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0);
+        log::info!("STT: audio_ms={} peak={} request_ms={}", pcm.len()/16, peak, started.elapsed().as_millis());
         let text=response.as_str().or_else(||response["text"].as_str()).unwrap_or("").trim();if text.is_empty(){log::debug!("классический STT ({stt}): пустой результат");return Ok(());}
         self.dialog.on_user_final(text);
         let command = if context.phrase == crate::wake_profiles::DEFAULT_PHRASE { text.to_owned() }

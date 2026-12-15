@@ -242,7 +242,11 @@ impl Provider {
                     .part("file", reqwest::multipart::Part::bytes(data).file_name(file_name).mime_str(mime).unwrap());
                 if let Some(language) = params["language"].as_str().filter(|s| !s.is_empty()) {
                     form = form.text(
-                        if self.id == "openai" { "language" } else { "language_code" },
+                        match (self.id, model) {
+                            ("openai", "gpt-transcribe") => "languages[]",
+                            ("openai", _) => "language",
+                            _ => "language_code",
+                        },
                         language.to_string(),
                     );
                 }
