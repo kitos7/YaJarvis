@@ -1009,6 +1009,8 @@ pub fn tts_missing(host: &Host, s: &Settings, p: &Profile) -> String {
     }
     match p.effective_tts_engine() {
         "none" => String::new(),
+        "alice" if s.standalone_no_alice => "Для озвучки включите штатную Алису".into(),
+        "alice" => String::new(),
         "openai" => key_missing(host, s, "openai"),
         "elevenlabs" => key_missing(host, s, "elevenlabs"),
         id => {
@@ -4295,6 +4297,9 @@ impl Engine {
         if profile.is_classic() && profile.effective_tts_engine() == "none" {
             return Err("У выбранного ассистента отключена озвучка".into());
         }
+        if profile.is_classic() && profile.effective_tts_engine() == "alice" {
+            return Err("Штатная Алиса произносит фразы на колонке и не отдаёт аудиофайл для кеша".into());
+        }
         let missing = tts_missing(&self.host, &s, profile);
         if !missing.is_empty() {
             return Err(missing);
@@ -4374,6 +4379,10 @@ impl Engine {
         let missing = tts_missing(&self.host, &s, &p);
         if !missing.is_empty() {
             return Err(missing);
+        }
+        if p.is_classic() && p.effective_tts_engine() == "alice" {
+            crate::alice::vocalize_reply(text, limit, || self.speech_epoch.load(Ordering::SeqCst) != epoch)?;
+            return Ok(false);
         }
         let t0 = Instant::now();
         const READ_ALOUD: &str = "Ты озвучиваешь готовый текст. На пришедший текст сразу, коротко и дословно произнеси вслух ровно эту фразу, ничего не добавляя и не комментируя, и сразу замолчи.";
@@ -5006,6 +5015,7 @@ impl Engine {
         alice::follow_logs(vec![
             (alice::MAIND_LOG, Box::new(move |line| {
                 let Some(e) = w1.upgrade() else { return };
+                alice::update_native_voice_log(line);
                 if is_jarvis_alice_log(line) {
                     *last_jarvis_req.lock().unwrap() = Some(Instant::now());
                 }

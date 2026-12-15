@@ -231,7 +231,9 @@
             {@render options(providers.tts)}
           </select>
         </div>
-        {#if profile.tts_engine !== "none"}
+        {#if profile.tts_engine === "alice"}
+          <small>Готовый текст произносит штатная Алиса на колонке.</small>
+        {:else if profile.tts_engine !== "none"}
           {@render stageModel("tts", "Модель озвучки", ttsKind, models.tts[ttsKind])}
         {/if}
       </div></div>

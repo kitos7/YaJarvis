@@ -53,6 +53,14 @@ impl Classic {
                     if single_reply && actor.dialog.followups_blocked() {
                         continue;
                     }
+                    // Quasar plays outside the normal PCM echo guard. Its own
+                    // voice must not start a turn and abort the current reply.
+                    if crate::alice::reply_in_progress() {
+                        if vad.in_speech() || !vad.preroll.is_empty() {
+                            vad = Capture::new(silence_s, initial_background, boost_db);
+                        }
+                        continue;
+                    }
                     let (started,finished)=vad.feed_chunks(&pcm);
                     if vad.speaking {
                         actor.dialog.heard_input(std::time::Instant::now());
@@ -322,8 +330,53 @@ impl Classic {
         }
         Ok(())
     }
+    async fn speak_alice(&self, context: &Context, text: &str, generation: u64) -> Result<(), String> {
+        if context.settings.standalone_no_alice {
+            return Err("Для озвучки включите штатную Алису".into());
+        }
+        if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst) != generation {
+            return Ok(());
+        }
+        self.dialog.working(1);
+        struct Speaking<'a> {
+            cancelled: Arc<AtomicBool>,
+            dialog: &'a Dialog,
+        }
+        impl Drop for Speaking<'_> {
+            fn drop(&mut self) {
+                self.cancelled.store(true, Ordering::SeqCst);
+                self.dialog.working(-1);
+            }
+        }
+        let speaking = Speaking {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            dialog: &self.dialog,
+        };
+        let cancelled = speaking.cancelled.clone();
+        static CITATION: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {
+            regex_lite::Regex::new(r"\s*\(\[[^\]]+\]\(https?://[^\s)]+\)\)").unwrap()
+        });
+        let text = CITATION.replace_all(text, "").into_owned();
+        let result = tokio::task::spawn_blocking(move || {
+            static ALICE_SPEECH: Mutex<()> = Mutex::new(());
+            let _guard = ALICE_SPEECH.lock().map_err(|e| e.to_string())?;
+            crate::alice::vocalize_reply(&text, Duration::from_secs(90), || cancelled.load(Ordering::SeqCst))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if result.is_ok() {
+            self.dialog.heard_voice();
+        } else if let Err(ref err) = result {
+            log::warn!("Штатная озвучка Алисы: {err}");
+        }
+        result
+    }
+
     async fn speak(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
         let provider=context.profile.effective_tts_engine();
+        if provider == "alice" {
+            return self.speak_alice(context, text, generation).await;
+        }
         if provider == "none" {
             let ok = !text.starts_with("Не ")
                 && !text.starts_with("Локальный режим")

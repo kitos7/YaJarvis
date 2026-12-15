@@ -113,6 +113,9 @@ fn tts_missing_for_replies(host: &crate::plugins::Host, settings: &Settings, pro
     if profile.is_classic() && profile.effective_tts_engine() == "none" {
         return "Озвучка отключена (выбран режим «Без озвучки»)".into();
     }
+    if profile.is_classic() && profile.effective_tts_engine() == "alice" {
+        return "Штатная Алиса не отдаёт аудиофайлы для кеша откликов".into();
+    }
     crate::engine::tts_missing(host, settings, profile)
 }
 

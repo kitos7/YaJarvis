@@ -229,10 +229,123 @@ pub fn cancel_vocalize() {
     }
 }
 
+static REPLY_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static VOICE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOG_VOICE_UNTIL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+// Some firmware only reports START_VOCALIZE playback through maind.
+static REPLY_PLAYBACK: std::sync::Mutex<(u64, bool)> = std::sync::Mutex::new((0, false));
+
+pub(crate) fn reply_in_progress() -> bool {
+    REPLY_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
+fn native_voice_log_state(line: &str) -> Option<bool> {
+    let (_, event) = line.split_once("alice_state_machine.cpp:")?;
+    event.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').find_map(|state| match state {
+        "LISTENING" | "BUSY" | "THINKING" | "SPEAKING" => Some(true),
+        "IDLE" => Some(false),
+        _ => None,
+    })
+}
+
+pub(crate) fn update_native_voice_log(line: &str) {
+    if let Some(active) = native_voice_log_state(line) {
+        if line.contains("onAliceStateChanged: SPEAKING") {
+            let mut playback = REPLY_PLAYBACK.lock().unwrap();
+            playback.0 += 1;
+            playback.1 = true;
+        } else if !active {
+            REPLY_PLAYBACK.lock().unwrap().1 = false;
+        }
+        let hold = if active { Duration::from_secs(30) } else { Duration::from_millis(650) };
+        *LOG_VOICE_UNTIL.lock().unwrap() = Some(Instant::now() + hold);
+    }
+}
+
+
+pub fn native_voice_active() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    VOICE_ACTIVE.load(Relaxed) || REPLY_COUNT.load(Relaxed) != 0
+        || LOG_VOICE_UNTIL.lock().unwrap().is_some_and(|until| Instant::now() < until)
+}
+
+fn native_voice_state(frame: &[u8]) -> Option<bool> {
+    let outer = decode_fields(frame)?;
+    let payload = match (outer.get(&3), outer.get(&253), outer.get(&252)) {
+        (Some(PbVal::Bytes(state)), _, _) |
+        (_, Some(PbVal::Varint(3)), Some(PbVal::Bytes(state))) => *state,
+        _ => return None,
+    };
+    match decode_fields(payload)?.get(&1)? {
+        PbVal::Varint(1 | 2 | 3 | 5) => Some(true),
+        PbVal::Varint(0 | 6) => Some(false),
+        _ => None,
+    }
+}
+
+/// Listen to Quasar voice state without logging request text.
+pub fn watch_voice_activity() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use tokio::io::AsyncReadExt;
+    tokio::spawn(async {
+        loop {
+            let _ = async {
+                let mut stream = tokio::net::TcpStream::connect("127.0.0.1:9875").await?;
+                loop {
+                    let frame = tokio::time::timeout(Duration::from_secs(60), async {
+                        let len = stream.read_u32_le().await? as usize;
+                        if len == 0 || len > 512 * 1024 {
+                            return Err(std::io::Error::other("invalid Quasar frame length"));
+                        }
+                        let mut frame = vec![0; len];
+                        stream.read_exact(&mut frame).await?;
+                        Ok(frame)
+                    }).await.map_err(std::io::Error::other)??;
+                    if let Some(active) = native_voice_state(&frame) {
+                        VOICE_ACTIVE.store(active, Relaxed);
+                    }
+                }
+                #[allow(unreachable_code)]
+                Ok::<(), std::io::Error>(())
+            }.await;
+            VOICE_ACTIVE.store(false, Relaxed);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+}
+
+/// Use a longer grace period for conversational replies on firmware without TTS events.
+pub fn vocalize_reply(text: &str, timeout: Duration, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    struct Reply;
+    impl Drop for Reply {
+        fn drop(&mut self) {
+            REPLY_COUNT.fetch_sub(1, Relaxed);
+        }
+    }
+    let addr: SocketAddr = "127.0.0.1:9875".parse().unwrap();
+    let grace = Duration::from_secs(3)
+        + Duration::from_millis(70 * text.trim().chars().take(1200).count() as u64);
+    REPLY_COUNT.fetch_add(1, Relaxed);
+    let _reply = Reply;
+    vocalize_with_grace(addr, text, timeout, grace, cancelled)
+}
+
 fn vocalize_on(
     addr: SocketAddr,
     text: &str,
     timeout: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), String> {
+    vocalize_with_grace(addr, text, timeout, Duration::from_secs(3), cancelled)
+}
+
+fn vocalize_with_grace(
+    addr: SocketAddr,
+    text: &str,
+    timeout: Duration,
+    grace: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Result<(), String> {
     let text = text.trim();
@@ -246,6 +359,7 @@ fn vocalize_on(
         .map_err(|e| format!("Алиса недоступна: {e}"))?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+    let initial_playback = REPLY_PLAYBACK.lock().unwrap().0;
     let mut payload = subscribe_frame();
     payload.extend_from_slice(&vocalize_frame(text));
     stream
@@ -254,7 +368,7 @@ fn vocalize_on(
 
     let started_at = Instant::now();
     // Если прошивка не шлёт события поля 18, не блокируем поток на весь таймаут.
-    let no_event_grace = Duration::from_secs(3).min(timeout);
+    let no_event_grace = grace.min(timeout);
     let mut tts_started = false;
     let mut len_buf = [0u8; 4];
     let mut len_got = 0usize;
@@ -326,7 +440,12 @@ fn vocalize_on(
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
-                if !tts_started && started_at.elapsed() >= no_event_grace {
+                let (sequence, playing) = *REPLY_PLAYBACK.lock().unwrap();
+                if sequence != initial_playback && !playing {
+                    return Ok(());
+                }
+                if !tts_started && started_at.elapsed() >= no_event_grace
+                    && (sequence == initial_playback || !playing) {
                     return Ok(());
                 }
             }
