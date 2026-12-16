@@ -3,6 +3,13 @@
 set -eu
 cd "$(dirname "$0")"
 : "${VERSION:=dev}" "${REPO:=newfpv/YaJarvis}" "${ZIG:=zig}"
+# Optional persistent dependency cache for isolated Lite 2 build directories.
+if [ "${STATION_CORE_ONLY:-0}" = 1 ] && [ -n "${YAJARVIS_CORE_TARGET_DIR:-}" ] && [ -z "${CARGO_TARGET_DIR:-}" ]; then
+    case "$YAJARVIS_CORE_TARGET_DIR" in
+        /*) export CARGO_TARGET_DIR="$YAJARVIS_CORE_TARGET_DIR" ;;
+        *) echo "YAJARVIS_CORE_TARGET_DIR must be absolute" >&2; exit 1 ;;
+    esac
+fi
 VERSION=${VERSION#v}
 export JARVIS_VERSION="$VERSION" JARVIS_REPO="$REPO"
 if [ -z "${STATION_PLUGIN_IDS:-}" ] && [ -z "${JARVIS_UI:-}" ]; then
@@ -28,6 +35,22 @@ cat > "$tools/ar" <<'EOF'
 exec "$ZIG" ar "$@"
 EOF
 chmod +x "$tools/cc" "$tools/ar"
+# Opus caches absolute compiler and toolchain paths across temporary checkouts.
+compiler_dir=$tools
+toolchain="$PWD/scripts/aarch64-musl.cmake"
+if [ -n "${YAJARVIS_CORE_TARGET_DIR:-}" ] && [ "${CARGO_TARGET_DIR:-}" = "$YAJARVIS_CORE_TARGET_DIR" ]; then
+    compiler_id=$(cat "$tools/cc" "$tools/ar" "$toolchain" | sha256sum | cut -d' ' -f1)
+    compiler_dir="$CARGO_TARGET_DIR/yj-tools/$compiler_id"
+    mkdir -p "$compiler_dir"
+    for src in "$tools/cc" "$tools/ar" "$toolchain"; do
+        dest="$compiler_dir/${src##*/}"
+        if [ ! -f "$dest" ]; then
+            cp -p "$src" "$dest.$$"
+            mv "$dest.$$" "$dest"
+        fi
+    done
+    toolchain="$compiler_dir/aarch64-musl.cmake"
+fi
 
 "$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -shared -fPIC -O2 -s -Wl,--version-script=station/vqe_tap.map -o "$tools/vqe_tap-armhf.so" station/vqe_tap.c -ldl
 "$ZIG" cc -target aarch64-linux-gnu.2.30 -shared -fPIC -O2 -s -Wl,--version-script=station/vqe_tap.map -o "$tools/vqe_tap-arm64.so" station/vqe_tap.c -ldl
@@ -64,9 +87,9 @@ for arch in ${STATION_ARCHES:-arm64 armv7}; do
         *) echo "Unknown Station architecture: $arch" >&2; exit 1 ;;
     esac
     env_target=$(printf '%s' "$target" | tr - _)
-    export "CC_$env_target=$tools/cc" "AR_$env_target=$tools/ar"
-    export "CMAKE_TOOLCHAIN_FILE_$env_target=$PWD/scripts/aarch64-musl.cmake" "CMAKE_GENERATOR_$env_target=Ninja"
-    export JARVIS_CMAKE_CC="$tools/cc" JARVIS_CMAKE_AR="$tools/ar"
+    export "CC_$env_target=$compiler_dir/cc" "AR_$env_target=$compiler_dir/ar"
+    export "CMAKE_TOOLCHAIN_FILE_$env_target=$toolchain" "CMAKE_GENERATOR_$env_target=Ninja"
+    export JARVIS_CMAKE_CC="$compiler_dir/cc" JARVIS_CMAKE_AR="$compiler_dir/ar"
     release="${CARGO_TARGET_DIR:-$PWD/jarvis/target}/$target/release"
     if [ -n "${STATION_PLUGIN_IDS:-}" ]; then
         sh scripts/pack-official.sh "$out" "$arch" "$target" "$release" $STATION_PLUGIN_IDS

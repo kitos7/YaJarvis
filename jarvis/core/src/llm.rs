@@ -84,7 +84,7 @@ pub async fn ask(host:&Host,s:&Settings,p:&Profile,instructions:&str,text:&str,t
 }
 
 pub async fn ask_with_pool(host:&Host,s:&Settings,p:&Profile,instructions:&str,text:&str,tools:&Tools,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>)->Result<String,String>{
-    ask_with_history_detail_pool(host, s, p, instructions, &[], text, tools, defs, gemini_pool)
+    ask_with_history_detail_pool(host, s, p, instructions, &[], text, tools, defs, gemini_pool, None)
         .await
         .map(|reply| reply.text)
 }
@@ -96,15 +96,15 @@ pub async fn ask_with_history(host:&Host,s:&Settings,p:&Profile,instructions:&st
 }
 
 pub async fn ask_with_history_detail(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:&Tools,defs:Vec<Value>)->Result<AskReply,String>{
-    ask_with_history_detail_pool(host, s, p, instructions, history, text, tools, defs, None).await
+    ask_with_history_detail_pool(host, s, p, instructions, history, text, tools, defs, None, None).await
 }
 
-pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:&Tools,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>)->Result<AskReply,String>{
-    ask_inner(host, s, p, instructions, history, text, Some(tools), defs, gemini_pool).await
+pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:&Tools,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>,turn_id:Option<u64>)->Result<AskReply,String>{
+    ask_inner(host, s, p, instructions, history, text, Some(tools), defs, gemini_pool, turn_id).await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:Option<&Tools>,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>)->Result<AskReply,String>{
+async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&[Turn],text:&str,tools:Option<&Tools>,defs:Vec<Value>,gemini_pool:Option<&crate::gemini_pool::GeminiPool>,turn_id:Option<u64>)->Result<AskReply,String>{
     let explicit = p.effective_llm_engine();
     if explicit == "local" {
         return Err("Локальный режим: текстовая модель отключена".into());
@@ -173,7 +173,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
     }
     messages.push(json!({"role":"user","content":text}));
     let mut music_turn = crate::music::MusicTurnTracker::default();
-    for _ in 0..5 {
+    for step in 0..5 {
         let mut body=match id {
             "gemini"=>{
                 let declarations=crate::gemini::declarations(&defs);
@@ -183,6 +183,9 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
             "grok"=>{let tools:Vec<_>=defs.iter().filter(|d|d["type"]=="function").map(|d|json!({"type":"function","function":{"name":d["name"],"description":d["description"],"parameters":d["parameters"]}})).collect();let mut body=json!({"model":model,"messages":messages,"stream":false});if !tools.is_empty(){body["tools"]=tools.into();}body},
             _=>{let mut tools=defs.clone();if p.web_search{tools.push(json!({"type":"web_search"}));}json!({"model":model,"instructions":instructions,"input":input,"tools":tools,"reasoning":{"effort":crate::chatgpt::effort(model,&p.effort)},"store":false,"stream":false})},
         };
+        if id == "openai" && turn_id.is_some() {
+            configure_voice_request(&mut body, p.priority);
+        }
         let response = if id == "gemini" {
             let tz = jiff::tz::TimeZone::get(&s.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
             let all_keys = crate::gemini_pool::effective_keys(&s.gemini_keys, &s.gemini_key);
@@ -250,6 +253,18 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
         } else {
             provider.request(id, json!({"op":"text","key":key,"model":model,"body":body}), Duration::from_secs(60)).await?
         };
+        if let Some(turn) = turn_id && id == "openai" {
+            let tier = match response["service_tier"].as_str() {
+                Some("priority" | "fast") => "priority",
+                Some("default" | "standard") => "default",
+                _ => "unknown",
+            };
+            let first = response["_jarvis_first_text_ms"].as_u64()
+                .map_or_else(|| "na".to_owned(), |ms| ms.to_string());
+            let search = response["output"].as_array().is_some_and(|items|
+                items.iter().any(|item| item["type"] == "web_search_call"));
+            log::info!("classic_openai turn={turn} step={step} tier={tier} first_text_ms={first} search={search}");
+        }
         let (answer,calls)=decode(id,&response)?;
         if response["candidates"][0].get("groundingMetadata").is_some()
             || response["output"].as_array().is_some_and(|items| items.iter().any(|item| item["type"] == "web_search_call"))
@@ -289,6 +304,13 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
     }
     Err("Модель не закончила за 5 шагов".into())
 }
+fn configure_voice_request(body: &mut Value, priority: bool) {
+    body["stream"] = json!(true);
+    if priority {
+        body["service_tier"] = json!("priority");
+    }
+}
+
 async fn run_tool(tools: &Tools, defs: &[Value], call: &Call) -> Result<String, String> {
     if call.name.is_empty() || call.name.len() > 100 || call.arguments.len() > 256 * 1024 {
         return Err("Неверный вызов инструмента".into());
@@ -445,6 +467,7 @@ pub async fn verify_user_stop_intent(
             None,
             vec![],
             gemini_pool,
+            None,
         ),
     )
     .await
@@ -467,6 +490,15 @@ fn decode(id:&str,response:&Value)->Result<(String,Vec<Call>),String>{
     if calls.len()>32{return Err("Модель вернула слишком много инструментов".into());}Ok((answer,calls))
 }
 #[cfg(test)]mod tests{use super::*;
+#[test]
+fn voice_priority_is_opt_in() {
+    for priority in [false, true] {
+        let mut body = json!({"model":"gpt-6-luna","stream":false});
+        configure_voice_request(&mut body, priority);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["service_tier"].as_str(), priority.then_some("priority"));
+    }
+}
 #[test]fn gemini_overload_and_timeout_move_to_the_fallback_model(){
     assert!(gemini_overloaded("gemini ответил 503: [UNAVAILABLE] This model is currently experiencing high demand."));
     assert!(gemini_overloaded("Провайдер не ответил вовремя"));

@@ -317,6 +317,13 @@ pub fn watch_voice_activity() {
 
 /// Use a longer grace period for conversational replies on firmware without TTS events.
 pub fn vocalize_reply(text: &str, timeout: Duration, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    vocalize_reply_observed(text, timeout, cancelled, |_| {})
+}
+
+pub(crate) fn vocalize_reply_observed(
+    text: &str, timeout: Duration, cancelled: impl Fn() -> bool,
+    on_start: impl FnOnce(&'static str),
+) -> Result<(), String> {
     use std::sync::atomic::Ordering::Relaxed;
     struct Reply;
     impl Drop for Reply {
@@ -329,7 +336,7 @@ pub fn vocalize_reply(text: &str, timeout: Duration, cancelled: impl Fn() -> boo
         + Duration::from_millis(70 * text.trim().chars().take(1200).count() as u64);
     REPLY_COUNT.fetch_add(1, Relaxed);
     let _reply = Reply;
-    vocalize_with_grace(addr, text, timeout, grace, cancelled)
+    vocalize_with_grace(addr, text, timeout, grace, cancelled, on_start)
 }
 
 fn vocalize_on(
@@ -338,7 +345,7 @@ fn vocalize_on(
     timeout: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Result<(), String> {
-    vocalize_with_grace(addr, text, timeout, Duration::from_secs(3), cancelled)
+    vocalize_with_grace(addr, text, timeout, Duration::from_secs(3), cancelled, |_| {})
 }
 
 fn vocalize_with_grace(
@@ -347,6 +354,7 @@ fn vocalize_with_grace(
     timeout: Duration,
     grace: Duration,
     cancelled: impl Fn() -> bool,
+    on_start: impl FnOnce(&'static str),
 ) -> Result<(), String> {
     let text = text.trim();
     if text.is_empty() {
@@ -369,6 +377,7 @@ fn vocalize_with_grace(
     let started_at = Instant::now();
     // Если прошивка не шлёт события поля 18, не блокируем поток на весь таймаут.
     let no_event_grace = grace.min(timeout);
+    let mut on_start = Some(on_start);
     let mut tts_started = false;
     let mut len_buf = [0u8; 4];
     let mut len_got = 0usize;
@@ -427,7 +436,10 @@ fn vocalize_with_grace(
                 }
                 if let Some(code) = extract_alice_event(&body) {
                     match code {
-                        6 => tts_started = true,            // TTS_STARTED
+                        6 => {
+                            tts_started = true;
+                            if let Some(report) = on_start.take() { report("alice_tts_started"); }
+                        }
                         1 if tts_started => return Ok(()),  // TTS_COMPLETED
                         4 => return Err("штатный TTS Алисы сообщил об ошибке".into()), // ON_ALICE_ERROR
                         _ => {}
@@ -441,6 +453,9 @@ fn vocalize_with_grace(
                 ) =>
             {
                 let (sequence, playing) = *REPLY_PLAYBACK.lock().unwrap();
+                if sequence != initial_playback && let Some(report) = on_start.take() {
+                    report("alice_speaking_observed");
+                }
                 if sequence != initial_playback && !playing {
                     return Ok(());
                 }
@@ -889,7 +904,10 @@ mod tests {
             sock.write_all(&make_event_frame(3, 6)).unwrap();
             sock.write_all(&make_event_frame(210, 1)).unwrap();
         });
-        vocalize_on(addr, "Привет", Duration::from_secs(3), || false).unwrap();
+        let mut observed = None;
+        vocalize_with_grace(addr, "Привет", Duration::from_secs(3), Duration::from_secs(3),
+            || false, |stage| observed = Some(stage)).unwrap();
+        assert_eq!(observed, Some("alice_tts_started"));
         server.join().unwrap();
 
         // 2. ON_ALICE_ERROR(4) возвращает Err для локального earcon-фоллбека.

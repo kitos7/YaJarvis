@@ -1,4 +1,5 @@
 //! Optional cloud providers. Each provider is independently selected at compile time.
+mod responses;
 use serde_json::{Value,json};
 use std::{time::Duration,net::SocketAddr,sync::Mutex};
 use base64::{Engine,engine::general_purpose::STANDARD};
@@ -257,6 +258,14 @@ impl Provider {
         Ok((request, binary))
     }
     pub async fn request(&self, params: Value, network: Value) -> Result<Value, String> {
+        if self.id == "openai" && params["op"] == "warm" {
+            // Use the same routed pool as STT and Responses. No credentials or generation.
+            let client = self.client_for(&network, false)?;
+            let response = client.head(self.base.join("v1/models").unwrap())
+                .timeout(Duration::from_secs(3)).send().await
+                .map_err(|_| "Не удалось установить соединение OpenAI")?;
+            return Ok(json!({"status":response.status().as_u16()}));
+        }
         let key = params["key"].as_str().unwrap_or("").trim();
         if key.is_empty() || key.len() > 4096 || key.bytes().any(|b| b < 33 || b > 126) {
             return Err("Неверный API-ключ".into());
@@ -293,6 +302,7 @@ impl Provider {
             None
         };
         let (request, binary) = self.build_request(&active_client, op, &params, model, stt_audio.as_deref())?;
+        let started = std::time::Instant::now();
         let mut response = match self.authenticate(request, key).send().await {
             Ok(resp) => resp,
             Err(err) => {
@@ -336,6 +346,26 @@ impl Provider {
         let mut status = response.status();
         let mut retry_after = header_retry_after(response.headers());
         let limit = if binary { 16 * 1024 * 1024 } else { 4 * 1024 * 1024 };
+        let stream = self.id == "openai" && op == "text" && params["body"]["stream"] == true;
+        if stream && status == reqwest::StatusCode::BAD_REQUEST && params["body"]["service_tier"] == "priority" {
+            let bytes = read_body(&mut response, limit).await?;
+            let error: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            if error["error"]["param"] != "service_tier" {
+                let detail = format_http_error_detail(key, retry_after, &bytes);
+                return Err(format!("openai ответил 400: {detail}"));
+            }
+            // Only retry a rejected tier, never a partial or accepted generation.
+            let mut standard = params.clone();
+            standard["body"]["service_tier"] = json!("default");
+            let (request, _) = self.build_request(&active_client, op, &standard, model, None)?;
+            response = self.authenticate(request, key).send().await.map_err(|_| "Ошибка повторного запроса OpenAI")?;
+            status = response.status();
+            retry_after = header_retry_after(response.headers());
+        }
+        if stream && status.is_success() && response.headers().get("content-type")
+            .and_then(|v| v.to_str().ok()).is_some_and(|s| s.starts_with("text/event-stream")) {
+            return responses::read(&mut response, started, limit).await;
+        }
         let mut bytes = read_body(&mut response, limit).await?;
         if self.id == "gemini" && op == "text" && gemini_rejected_key(status, &bytes) {
             // Match the working Live API credential transport and keep the same network route.

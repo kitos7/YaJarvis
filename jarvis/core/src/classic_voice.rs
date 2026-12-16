@@ -1,9 +1,30 @@
 //! Classic STT → tools/LLM → TTS, without a Go process.
 use crate::{plugins::Host,settings::{Settings,Profile},tools::Tools,journal::Journal,session::{Session,Dialog}};
-use std::{sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{Receiver,SyncSender,sync_channel}},time::Duration};
+use std::{sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{Receiver,SyncSender,sync_channel}},time::{Duration,Instant}};
 use tokio::sync::mpsc;
 use serde_json::json;
 use base64::{Engine as _,engine::general_purpose::STANDARD as B64};
+
+// Scoped to one captured utterance, even when a new question interrupts playback.
+#[derive(Clone, Copy)]
+struct TurnTiming {
+    id: u64,
+    captured: Instant,
+}
+
+impl TurnTiming {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), captured: Instant::now() }
+    }
+
+    fn mark(self, stage: &'static str, start: Instant) {
+        let now = Instant::now();
+        log::info!("classic_latency turn={} stage={} ms={} since_capture_ms={}",
+            self.id, stage, now.duration_since(start).as_millis(),
+            now.duration_since(self.captured).as_millis());
+    }
+}
 
 pub struct Classic {
     dialog:Dialog,frames:mpsc::Sender<Vec<i16>>,say:mpsc::Sender<String>,
@@ -23,6 +44,17 @@ impl Classic {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn open_with(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32)->Arc<Self>{
+        if !settings.openai_key.is_empty()
+            && (profile.effective_stt_engine() == "openai"
+                || matches!(profile.effective_llm_engine(), "openai" | "live"))
+            && let Ok(provider) = host.provider("openai")
+        {
+            rt.spawn(async move {
+                let started = Instant::now();
+                let result = provider.request("openai", json!({"op":"warm"}), Duration::from_secs(3)).await;
+                log::info!("classic_warm connected={} ms={}", result.is_ok(), started.elapsed().as_millis());
+            });
+        }
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
         let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),stop:tokio::sync::Notify::new(),last_failure:Mutex::new(None)});
@@ -35,7 +67,7 @@ impl Classic {
                 _=actor.stop.notified()=>break,
                 Some(text)=messages.recv()=>{
                     tasks.abort_all();let generation=actor.generation.fetch_add(1,Ordering::SeqCst)+1;
-                    let me=actor.clone();let context=context.clone();tasks.spawn(async move{me.speak(&context,&text,generation).await});
+                    let me=actor.clone();let context=context.clone();tasks.spawn(async move{me.speak(&context,&text,generation,None).await});
                 },
                 result=tasks.join_next(),if !tasks.is_empty()=>{
                     actor.dialog.working(-1);
@@ -75,7 +107,10 @@ impl Classic {
                             actor.dialog.block_followups();
                         }
                         let me=actor.clone();let context=context.clone();let generation=actor.generation.load(Ordering::SeqCst);
-                        actor.dialog.working(1);tasks.spawn(async move{me.turn(&context,utt,generation).await});
+                        let timing = TurnTiming::new();
+                        log::info!("classic_latency turn={} silence_limit_ms={} audio_ms={}",
+                            timing.id, vad.silence_limit / 16, utt.len() / 16);
+                        actor.dialog.working(1);tasks.spawn(async move{me.turn(&context,utt,generation,timing).await});
                         if single_reply {
                             break;
                         }
@@ -89,7 +124,7 @@ impl Classic {
         let vpn_blocked = context.proxy.as_ref().is_some_and(|p| matches!(p.route(provider), crate::vpn::Route::Blocked(_)));
         *self.last_failure.lock().unwrap() = Some(crate::voice_error::classify(provider, stage, err, None, vpn_blocked));
     }
-    async fn turn(&self,context:&Context,pcm:Vec<i16>,generation:u64)->Result<(),String>{
+    async fn turn(&self,context:&Context,pcm:Vec<i16>,generation:u64,timing:TurnTiming)->Result<(),String>{
         let stt=context.profile.effective_stt_engine();
         let started = std::time::Instant::now();
         let wav_b64=B64.encode(wav(&pcm));
@@ -107,6 +142,7 @@ impl Classic {
                 Err(e) => { log::warn!("классический STT ({id}): {e}"); self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); return Err(e); }
             },
         };
+        timing.mark("stt", started);
         let peak = pcm.iter().map(|sample| sample.unsigned_abs()).max().unwrap_or(0);
         log::info!("STT: audio_ms={} peak={} request_ms={}", pcm.len()/16, peak, started.elapsed().as_millis());
         let text=response.as_str().or_else(||response["text"].as_str()).unwrap_or("").trim();if text.is_empty(){log::debug!("классический STT ({stt}): пустой результат");return Ok(());}
@@ -132,13 +168,13 @@ impl Classic {
                 Ok(answer) | Err(answer) => answer,
             };
             self.dialog.on_bot(&answer);
-            self.speak(context, &answer, generation).await?;
+            self.speak(context, &answer, generation, Some(timing)).await?;
             self.dialog.finish_turn("");
             return Ok(());
         }
         if let Some((owner,answer))=context.host.voice_prefix_command(command).await {
             self.dialog.annotate(&owner,&answer);
-            self.speak(context,&answer,generation).await?;
+            self.speak(context,&answer,generation, Some(timing)).await?;
             self.dialog.finish_turn("");
             return Ok(());
         }
@@ -147,16 +183,16 @@ impl Classic {
         {
             let answer = set_alarm().await;
             self.dialog.on_bot(&answer);
-            self.speak(context, &answer, generation).await?;
+            self.speak(context, &answer, generation, Some(timing)).await?;
             self.dialog.finish_turn("");
             return Ok(());
         }
         if let Some(question)=crate::fastcmd::clarification(command) {
-            self.dialog.annotate("уточнение",question);self.speak(context,question,generation).await?;self.dialog.finish_turn("");return Ok(());
+            self.dialog.annotate("уточнение",question);self.speak(context,question,generation, Some(timing)).await?;self.dialog.finish_turn("");return Ok(());
         }
         if let Some(control)=&context.tools.music_fast {
             let answer=control(command.to_string()).await;
-            if let Some(answer)=answer{self.dialog.on_bot(&answer);self.speak(context,&answer,generation).await?;self.dialog.finish_turn("");return Ok(());}
+            if let Some(answer)=answer{self.dialog.on_bot(&answer);self.speak(context,&answer,generation, Some(timing)).await?;self.dialog.finish_turn("");return Ok(());}
         }
         let mut close_after = false;
         let outcome = context.host.command_outcome(command, None).await;
@@ -167,15 +203,19 @@ impl Classic {
                     "Локальный режим: команда не распознана.".to_string()
                 } else {
                     let history=context.history.lock().unwrap().clone();
+                    let prepare = Instant::now();
                     let (extra,defs)=context.tools.prepare().await;
+                    timing.mark("prepare", prepare);
                     let llm_provider = {
                         let e = context.profile.effective_llm_engine();
                         if e.is_empty() { "classic" } else { e }
                     };
-                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}\n{}\n{extra}",context.instructions,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
+                    let llm = Instant::now();
+                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}\n{}\n{extra}",context.instructions,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref(),Some(timing.id)).await {
                         Ok(r) => r,
                         Err(e) => { self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e); return Err(e); }
                     };
+                    timing.mark("llm", llm);
                     if self.dialog.stop_requested() || self.dialog.close_requested() {
                         self.dialog.finish_turn("");
                         self.close();
@@ -262,15 +302,19 @@ impl Classic {
                     "Локальный режим: команда не распознана.".to_string()
                 } else {
                     let history=context.history.lock().unwrap().clone();
+                    let prepare = Instant::now();
                     let (extra,defs)=context.tools.prepare().await;
+                    timing.mark("prepare", prepare);
                     let llm_provider = {
                         let e = context.profile.effective_llm_engine();
                         if e.is_empty() { "classic" } else { e }
                     };
-                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}\n{}\n{extra}",context.instructions,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
+                    let llm = Instant::now();
+                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}\n{}\n{extra}",context.instructions,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref(),Some(timing.id)).await {
                         Ok(r) => r,
                         Err(e) => { self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e); return Err(e); }
                     };
+                    timing.mark("llm", llm);
                     if self.dialog.stop_requested() || self.dialog.close_requested() {
                         self.dialog.finish_turn("");
                         self.close();
@@ -289,7 +333,7 @@ impl Classic {
         };
         if self.generation.load(Ordering::SeqCst)!=generation{return Ok(());}
         self.dialog.on_bot(&answer);
-        self.speak(context,&answer,generation).await?;
+        self.speak(context,&answer,generation, Some(timing)).await?;
         self.dialog.finish_turn("");
         if close_after {
             self.dialog.request_close();
@@ -333,7 +377,7 @@ impl Classic {
         }
         Ok(())
     }
-    async fn speak_alice(&self, context: &Context, text: &str, generation: u64) -> Result<(), String> {
+    async fn speak_alice(&self, context: &Context, text: &str, generation: u64, timing: Option<TurnTiming>, started: Instant) -> Result<(), String> {
         if context.settings.standalone_no_alice {
             return Err("Для озвучки включите штатную Алису".into());
         }
@@ -363,7 +407,11 @@ impl Classic {
         let result = tokio::task::spawn_blocking(move || {
             static ALICE_SPEECH: Mutex<()> = Mutex::new(());
             let _guard = ALICE_SPEECH.lock().map_err(|e| e.to_string())?;
-            crate::alice::vocalize_reply(&text, Duration::from_secs(90), || cancelled.load(Ordering::SeqCst))
+            crate::alice::vocalize_reply_observed(&text, Duration::from_secs(90),
+                || cancelled.load(Ordering::SeqCst),
+                |stage| {
+                    if let Some(t) = timing { t.mark(stage, started); }
+                })
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -375,10 +423,12 @@ impl Classic {
         result
     }
 
-    async fn speak(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
+    async fn speak(&self,context:&Context,text:&str,generation:u64,timing:Option<TurnTiming>)->Result<(),String>{
+        let started = Instant::now();
+        if let Some(t) = timing { t.mark("answer_ready", t.captured); }
         let provider=context.profile.effective_tts_engine();
         if provider == "alice" {
-            return self.speak_alice(context, text, generation).await;
+            return self.speak_alice(context, text, generation, timing, started).await;
         }
         if provider == "none" {
             let ok = !text.starts_with("Не ")
@@ -418,19 +468,23 @@ impl Classic {
                 Err(e) => { self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); return Err(e); }
             },
         };
+        if let Some(t) = timing { t.mark("tts_response", started); }
         let b64=result["audio"].as_str().or_else(||result["audio_b64"].as_str()).ok_or("Нет голоса TTS")?;
         let bytes=B64.decode(b64).map_err(|_|"Неверный голос TTS")?;
         let rate=result["rate"].as_u64().unwrap_or(24000) as usize;
         if !matches!(rate,16000|24000|48000) || bytes.len()%2!=0{return Err("Неверный формат TTS".into());}
         let samples:Vec<i16>=bytes.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect();
         let samples=resample_pcm(&samples,rate,24000);
-        for chunk in samples.chunks(1200){
+        for (i, chunk) in samples.chunks(1200).enumerate(){
             let mut pcm=chunk.to_vec();
             loop {
                 if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst)!=generation{return Ok(());}
                 let tx=self.out.lock().unwrap().clone().ok_or("Разговор закрыт")?;
                 match tx.try_send(pcm){Ok(())=>break,Err(std::sync::mpsc::TrySendError::Full(data))=>pcm=data,Err(_)=>return Ok(())}
                 tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if i == 0 && let Some(t) = timing {
+                t.mark("first_pcm_queued", started);
             }
         }
         Ok(())
@@ -580,9 +634,9 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         let sess=Classic::open(&tokio::runtime::Handle::current(),host.clone(),tools.clone(),journal.clone(),Settings::default(),profile.clone(),"inst".into(),"Джарвис".into());
         let rx=sess.take_audio().unwrap();
         let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None};
-        sess.turn(&ctx,vec![0;3200],0).await.unwrap();
+        sess.turn(&ctx,vec![0;3200],0, TurnTiming::new()).await.unwrap();
         let pcm1=rx.recv_timeout(Duration::from_secs(2)).unwrap();assert_eq!(pcm1.len(),3);
-        sess.turn(&ctx,vec![0;3200],0).await.unwrap();
+        sess.turn(&ctx,vec![0;3200],0, TurnTiming::new()).await.unwrap();
         let pcm2=rx.recv_timeout(Duration::from_secs(2)).unwrap();assert_eq!(pcm2.len(),3);
         let items=journal.items(10);assert!(items.iter().any(|t|t.answer=="ответ 2"));
         sess.close();host.stop_all().await;std::fs::remove_dir_all(dir).unwrap();
@@ -707,7 +761,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
             gemini_pool: None,
             proxy: None,
         };
-        sess.turn(&ctx, vec![0; 3200], 0).await.unwrap();
+        sess.turn(&ctx, vec![0; 3200], 0, TurnTiming::new()).await.unwrap();
         let pcm = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!pcm.is_empty());
         let items = journal.items(10);
